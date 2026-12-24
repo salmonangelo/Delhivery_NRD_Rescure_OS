@@ -1,0 +1,73 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+
+# Databases & local runtime state
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.dump
+*.sql.gz
+data/
+!data/README.md
+pilot_package/
+backups/
+logs/
+tmp/
+*.bak
+
+# Datasets, archives & generated eval artifacts
+*.jsonl
+*.ndjson
+*.csv
+*.xlsx
+*.parquet
+*.zip
+*.tar
+*.tar.gz
+*.gz
+eval/eval_report*.json
+eval/failures*.json
+eval/reports/
+
+# Extra env & credential files
+.env.*
+!.env.example
+frontend/.env.*
+!frontend/.env.example
+credentials.json
+*service-account*.json
+*.secret
+
+# Editors
+.vscode/
+.idea/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+*.tsbuildinfo
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
