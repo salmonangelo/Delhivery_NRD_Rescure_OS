@@ -1,0 +1,127 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ndr_rescue
+      POSTGRES_USER: dellivery
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dellivery -d ndr_rescue"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  tms-adapter:
+    build:
+      context: .
+      dockerfile: services/tms-adapter/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TMS_PROVIDER: ${TMS_PROVIDER:-sandbox}
+      TMS_BASE_URL: ${TMS_BASE_URL:-https://d2fx6o52qv8n2b.cloudfront.net}
+      TMS_API_KEY: ${TMS_API_KEY:-}
+      TMS_RATE_LIMIT_PER_MIN: ${TMS_RATE_LIMIT_PER_MIN:-26}
+      IDEMPOTENCY_DB_PATH: /data/tms_idempotency.db
+    volumes:
+      - adapterdata:/data
+    expose:
+      - "8001"
+
+  safety-guard:
+    build:
+      context: .
+      dockerfile: services/safety-guard/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    expose:
+      - "8002"
+
+  ops-audit:
+    build:
+      context: .
+      dockerfile: services/ops-audit/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://dellivery:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/ndr_rescue
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "8003"
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: services/orchestrator/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TMS_ADAPTER_URL: http://tms-adapter:8001
+      SAFETY_GUARD_URL: http://safety-guard:8002
+      OPS_AUDIT_URL: http://ops-audit:8003
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    depends_on:
+      - tms-adapter
+      - safety-guard
+      - ops-audit
+    expose:
+      - "8004"
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      USE_REMOTE_SERVICES: "true"
+      TMS_ADAPTER_URL: http://tms-adapter:8001
+      SAFETY_GUARD_URL: http://safety-guard:8002
+      OPS_AUDIT_URL: http://ops-audit:8003
+      ORCHESTRATOR_URL: http://orchestrator:8004
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+    depends_on:
+      - orchestrator
+      - ops-audit
+      - tms-adapter
+      - safety-guard
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    depends_on:
+      - api-gateway
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
+  adapterdata:
