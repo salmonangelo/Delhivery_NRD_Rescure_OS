@@ -64,10 +64,13 @@ npm run dev
 | `TMS_BASE_URL` | `https://d2fx6o52qv8n2b.cloudfront.net` | TMS API base URL |
 | `TMS_API_KEY` | — | Default tenant key (eval endpoints override per request) |
 | `TMS_RATE_LIMIT_PER_MIN` | `26` | Safe cap under the 30 req/min sandbox limit (25–28 recommended) |
-| `LLM_PROVIDER` | `gemini` | `gemini` (REST JSON mode + fallback) or `rule` (offline deterministic NLU) |
-| `LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID (replaces deprecated `gemini-2.5-flash`; override with e.g. `gemini-4-hydrogen`) |
-| `LLM_MAX_RETRIES` | `3` | Bounded retries with exponential backoff + jitter on `429`/`5xx`/timeouts |
-| `LLM_MIN_INTERVAL_SECONDS` | `0.0` | Minimum pacing gap between Gemini calls (`eval/run_eval.py --mode gemini` defaults to `4.5`s) |
+| `LLM_PROVIDER` | `gemini` | `gemini`, `groq`, `openrouter`, `auto` (failover chain → rule), or `rule` (offline deterministic NLU) |
+| `LLM_FALLBACK_ORDER` | `gemini,groq,openrouter` | Ordered failover chain across configured providers (each has its own circuit breaker + quota fast-fail) |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Primary Gemini model ID (replaces deprecated `gemini-2.5-flash`; override with e.g. `gemini-4-hydrogen`) |
+| `GROQ_API_KEY` / `GROQ_MODEL` | — / `openai/gpt-oss-20b` | Optional free-tier Groq backup provider (OpenAI-compatible JSON mode, zero extra SDKs) |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | — / `openrouter/free` | Optional free-tier OpenRouter backup provider (OpenAI-compatible JSON mode) |
+| `LLM_MAX_RETRIES` | `3` | Bounded retries with exponential backoff + jitter on `429`/`5xx`/timeouts (daily quotas & `401`/`402`/`403` fail over immediately) |
+| `LLM_MIN_INTERVAL_SECONDS` | `0.0` | Minimum pacing gap between LLM calls (`eval/run_eval.py` defaults to `4.5`s in non-rule modes) |
 | `GEMINI_API_KEY` | — | Optional Gemini API key (never logged; PII is masked before prompting) |
 | `DATABASE_URL` | `sqlite:///./data/runtime/ndr_rescue.db` | SQLite locally or `postgresql+psycopg://...` in prod |
 | `REDIS_URL` | — | Optional Redis URL for live pub/sub broadcasting |

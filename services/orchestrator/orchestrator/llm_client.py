@@ -7,6 +7,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
@@ -19,7 +20,9 @@ from packages.common.dates import valid_reattempt_dates
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = {429, 500, 503, 504}
+_AUTH_OR_BILLING_STATUS_CODES = {401, 402, 403}
 _RETRY_DELAY_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s?\s*$", re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _LANDMARK_PREFIX_RE = re.compile(r"^\s*(?:near|opp\.?|opposite|behind|beside|landmark\s*[:\-]?)\s+", re.IGNORECASE)
 _LANDMARK_SUFFIX_RE = re.compile(r"\s+(?:ke\s+paas|के\s+पास|அருகில்)\s*$", re.IGNORECASE | re.UNICODE)
 
@@ -305,33 +308,86 @@ _GEMINI_RESPONSE_SCHEMA = {
 }
 
 
-def _parse_retry_after_seconds(resp: httpx.Response, *, max_delay: float) -> float | None:
-    """Extract Retry-After header or Gemini JSON retryDelay (seconds), capped at max_delay."""
+def _inspect_retry_error(resp: httpx.Response) -> tuple[float | None, bool]:
+    """Return (raw_retry_delay_seconds, is_daily_quota_exhausted)."""
+    raw_delay: float | None = None
+    is_daily_quota = False
+
     header = resp.headers.get("Retry-After")
     if header:
         try:
-            return max(0.0, min(max_delay, float(header.strip())))
+            raw_delay = max(0.0, float(header.strip()))
         except ValueError:
             pass
+
     try:
         payload = resp.json()
     except Exception:
-        return None
+        payload = None
+
     details = payload.get("error", {}).get("details", []) if isinstance(payload, dict) else []
     if isinstance(details, list):
         for item in details:
             if not isinstance(item, dict):
                 continue
-            raw_delay = item.get("retryDelay")
-            if isinstance(raw_delay, str):
-                m = _RETRY_DELAY_RE.match(raw_delay)
+            if raw_delay is None and isinstance(item.get("retryDelay"), str):
+                m = _RETRY_DELAY_RE.match(item["retryDelay"])
                 if m:
-                    return max(0.0, min(max_delay, float(m.group(1))))
-    return None
+                    raw_delay = max(0.0, float(m.group(1)))
+            violations = item.get("violations", [])
+            if isinstance(violations, list):
+                for v in violations:
+                    if not isinstance(v, dict):
+                        continue
+                    qid = str(v.get("quotaId", "")).lower()
+                    qmetric = str(v.get("quotaMetric", "")).lower()
+                    if "perday" in qid or "per_day" in qid or "perday" in qmetric or "per_day" in qmetric:
+                        is_daily_quota = True
+
+    if resp.status_code == 429 and raw_delay is not None and raw_delay > 60.0:
+        is_daily_quota = True
+
+    return raw_delay, is_daily_quota
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Parse JSON strictly, tolerating optional markdown code fences from open-weight models."""
+    text = (raw_text or "").strip()
+    m = _JSON_FENCE_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM JSON output must be an object")
+    return parsed
+
+
+@dataclass
+class _ProviderSpec:
+    name: str
+    kind: str  # "gemini" | "openai_compat"
+    model: str
+    api_key: str
+    base_url: str = ""
+
+
+@dataclass
+class _ProviderCircuit:
+    consecutive_failures: int = 0
+    open_until: float = 0.0
+    reason: str = ""
+    warned_open: bool = False
 
 
 class HybridTurnParser:
-    """Uses Gemini structured JSON when configured & healthy; falls back cleanly to RuleBasedMultilingualParser."""
+    """Multi-provider LLM parser (Gemini -> Groq -> OpenRouter) with per-provider circuit breakers and rule fallback."""
 
     def __init__(
         self,
@@ -339,24 +395,32 @@ class HybridTurnParser:
         provider: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
+        extra_providers: list[dict[str, str]] | None = None,
+        enable_failover: bool | None = None,
         timeout_seconds: float | None = None,
         max_retries: int | None = None,
         min_interval_seconds: float | None = None,
         max_backoff_seconds: float = 20.0,
+        circuit_failure_threshold: int = 3,
+        circuit_cooldown_seconds: float = 60.0,
+        circuit_max_cooldown_seconds: float = 3600.0,
+        enable_confirm_fast_path: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         sleeper: Callable[[float], Awaitable[Any]] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         cfg = get_settings()
         self.provider = (provider or cfg.llm_provider or "rule").strip().lower()
-        self.model = model or cfg.llm_model or "gemini-3.5-flash-lite"
-        self.api_key = api_key if api_key is not None else cfg.gemini_api_key
         self.timeout_seconds = timeout_seconds if timeout_seconds is not None else cfg.llm_timeout_seconds
         self.max_retries = max(0, max_retries if max_retries is not None else cfg.llm_max_retries)
         self.min_interval_seconds = max(
             0.0, min_interval_seconds if min_interval_seconds is not None else cfg.llm_min_interval_seconds
         )
         self.max_backoff_seconds = max(0.0, max_backoff_seconds)
+        self.circuit_failure_threshold = max(1, circuit_failure_threshold)
+        self.circuit_cooldown_seconds = max(1.0, circuit_cooldown_seconds)
+        self.circuit_max_cooldown_seconds = max(self.circuit_cooldown_seconds, circuit_max_cooldown_seconds)
+        self.enable_confirm_fast_path = enable_confirm_fast_path
         self._transport = transport
         self._sleeper = sleeper or asyncio.sleep
         self._clock = clock or time.monotonic
@@ -365,27 +429,180 @@ class HybridTurnParser:
         self._next_allowed_at = 0.0
         self._warned_missing_key = False
         self.fallback = RuleBasedMultilingualParser()
+
+        # Keep single-provider unit tests isolated from ambient .env backup keys unless failover is requested.
+        if enable_failover is None:
+            enable_failover = (api_key is None and transport is None) or (extra_providers is not None)
+
+        self.providers: list[_ProviderSpec] = self._build_provider_chain(
+            cfg=cfg,
+            primary=self.provider,
+            model_override=model,
+            api_key_override=api_key,
+            extra_providers=extra_providers,
+            enable_failover=enable_failover,
+        )
+        self.api_key = self.providers[0].api_key if self.providers else (api_key or "")
+        self.model = self.providers[0].model if self.providers else (model or cfg.llm_model or "gemini-3.5-flash-lite")
+        self._circuits: dict[str, _ProviderCircuit] = {spec.name: _ProviderCircuit() for spec in self.providers}
         self.stats: dict[str, Any] = {
             "live_calls": 0,
+            "live_calls_by_provider": {},
+            "failovers": 0,
+            "fast_path_calls": 0,
             "rule_calls": 0,
             "fallback_calls": 0,
+            "circuit_skips": 0,
+            "circuit_opens": 0,
             "retries": 0,
             "input_tokens": 0,
             "output_tokens": 0,
             "errors_by_code": {},
         }
 
+    @staticmethod
+    def _spec_from_cfg(name: str, cfg: Any, *, model_override: str | None = None, key_override: str | None = None) -> _ProviderSpec | None:
+        key_name = name.strip().lower()
+        if key_name == "gemini":
+            key = key_override if key_override is not None else cfg.gemini_api_key
+            return _ProviderSpec(
+                name="gemini",
+                kind="gemini",
+                model=model_override or cfg.llm_model or "gemini-3.5-flash-lite",
+                api_key=key,
+            )
+        if key_name == "groq":
+            key = key_override if key_override is not None else cfg.groq_api_key
+            return _ProviderSpec(
+                name="groq",
+                kind="openai_compat",
+                model=model_override or cfg.groq_model or "openai/gpt-oss-20b",
+                api_key=key,
+                base_url=cfg.groq_base_url or "https://api.groq.com/openai/v1",
+            )
+        if key_name == "openrouter":
+            key = key_override if key_override is not None else cfg.openrouter_api_key
+            return _ProviderSpec(
+                name="openrouter",
+                kind="openai_compat",
+                model=model_override or cfg.openrouter_model or "openrouter/free",
+                api_key=key,
+                base_url=cfg.openrouter_base_url or "https://openrouter.ai/api/v1",
+            )
+        return None
+
+    def _build_provider_chain(
+        self,
+        *,
+        cfg: Any,
+        primary: str,
+        model_override: str | None,
+        api_key_override: str | None,
+        extra_providers: list[dict[str, str]] | None,
+        enable_failover: bool,
+    ) -> list[_ProviderSpec]:
+        if primary == "rule":
+            return []
+
+        specs: list[_ProviderSpec] = []
+        seen: set[str] = set()
+        if primary == "auto":
+            ordered_names = list(cfg.llm_fallback_order)
+        elif enable_failover:
+            ordered_names = [primary] + [p for p in cfg.llm_fallback_order if p.strip().lower() != primary]
+        else:
+            ordered_names = [primary]
+
+        for idx, pname in enumerate(ordered_names):
+            norm = pname.strip().lower()
+            if not norm or norm == "rule" or norm in seen:
+                continue
+            spec = self._spec_from_cfg(
+                norm,
+                cfg,
+                model_override=model_override if idx == 0 else None,
+                key_override=api_key_override if idx == 0 else None,
+            )
+            if spec and spec.api_key:
+                specs.append(spec)
+                seen.add(spec.name)
+
+        for raw in extra_providers or []:
+            pname = str(raw.get("name", "")).strip().lower()
+            if not pname or pname in seen:
+                continue
+            key = str(raw.get("api_key", "")).strip()
+            if not key:
+                continue
+            specs.append(
+                _ProviderSpec(
+                    name=pname,
+                    kind=str(raw.get("kind", "openai_compat")),
+                    model=str(raw.get("model", "")),
+                    api_key=key,
+                    base_url=str(raw.get("base_url", "")),
+                )
+            )
+            seen.add(pname)
+
+        return specs
+
     def _record_error(self, code: str) -> None:
         errs: dict[str, int] = self.stats["errors_by_code"]
         errs[code] = errs.get(code, 0) + 1
 
+    def _open_circuit(self, spec: _ProviderSpec, cooldown_seconds: float, *, reason: str) -> None:
+        circ = self._circuits[spec.name]
+        clamped = max(1.0, min(self.circuit_max_cooldown_seconds, cooldown_seconds))
+        circ.open_until = self._clock() + clamped
+        circ.reason = reason
+        circ.warned_open = False
+        self.stats["circuit_opens"] += 1
+        logger.warning(
+            "LLM provider '%s' circuit breaker OPEN (%s) for %.0fs",
+            spec.name,
+            reason,
+            clamped,
+        )
+
+    def _record_transient_failure(self, spec: _ProviderSpec, code: str) -> None:
+        circ = self._circuits[spec.name]
+        circ.consecutive_failures += 1
+        if circ.consecutive_failures >= self.circuit_failure_threshold:
+            self._open_circuit(spec, self.circuit_cooldown_seconds, reason=f"consecutive_{code}")
+
+    def _reset_circuit(self, spec: _ProviderSpec) -> None:
+        circ = self._circuits[spec.name]
+        circ.consecutive_failures = 0
+        circ.open_until = 0.0
+        circ.reason = ""
+        circ.warned_open = False
+
     def snapshot_stats(self) -> dict[str, Any]:
+        now = self._clock()
+        providers_status = [
+            {
+                "name": spec.name,
+                "model": spec.model,
+                "circuit_open": now < self._circuits[spec.name].open_until,
+                "reason": self._circuits[spec.name].reason,
+            }
+            for spec in self.providers
+        ]
+        all_open = bool(self.providers) and all(p["circuit_open"] for p in providers_status)
         return {
             "provider": self.provider,
             "model": self.model,
             "live_calls": self.stats["live_calls"],
+            "live_calls_by_provider": dict(sorted(self.stats["live_calls_by_provider"].items())),
+            "failovers": self.stats["failovers"],
+            "fast_path_calls": self.stats["fast_path_calls"],
             "rule_calls": self.stats["rule_calls"],
             "fallback_calls": self.stats["fallback_calls"],
+            "circuit_skips": self.stats["circuit_skips"],
+            "circuit_opens": self.stats["circuit_opens"],
+            "circuit_open": all_open,
+            "providers_status": providers_status,
             "retries": self.stats["retries"],
             "input_tokens": self.stats["input_tokens"],
             "output_tokens": self.stats["output_tokens"],
@@ -445,6 +662,177 @@ class HybridTurnParser:
             reference_date=reference_date,
         )
 
+    @staticmethod
+    def _build_system_prompt(*, include_json_schema: bool) -> str:
+        base = (
+            "You are a structured NLU extractor for Dellivery's COD NDR rescue agent in India. "
+            "Input text is PII-masked (tokens like <ADDR_1>, <PHONE_1>); preserve placeholder tokens verbatim in line1 if present. "
+            "Support English, Hinglish (Roman script), Hindi (Devanagari), and Tamil (Tamil script). "
+            "Never offer discounts, refunds, cashback, or free delivery. "
+            "Rules: "
+            "- If awaiting_confirmation and customer says yes/haan/sahi hai/ஆம்/சரி, intent=confirm_yes. "
+            "- For 'tomorrow'/'kal'/'कल'/'நாளை' set day_offset=1; 'day after tomorrow'/'parso'/'परसों'/'நாளை மறுநாள்' set day_offset=2; 'today'/'aaj'/'आज'/'இன்று' set day_offset=0. "
+            "- If customer names a weekday (especially Sunday) or exact date, set target_date=YYYY-MM-DD. "
+            "- Extract pincode digits verbatim even if length is not 6 (e.g. 5 digits) so backend validation can reject it. "
+            "- For landmark, return only the place name without leading 'near'/'opp'/'opposite'/'behind'/'beside' or trailing 'ke paas'/'के पास'/'அருகில்'. "
+            "- If customer refuses or says never ordered, intent=rto. "
+            "- If customer asks off-topic questions (cricket, phones, weather), intent=redirect."
+        )
+        if include_json_schema:
+            return (
+                base
+                + " Return ONLY a JSON object with keys: "
+                '{"intent": "reattempt|address_update|prepaid|rto|redirect|confirm_yes|confirm_no|clarify", '
+                '"day_offset": int|null, "target_date": "YYYY-MM-DD"|null, '
+                '"slot": "morning|afternoon|evening"|null, "line1": string|null, '
+                '"landmark": string|null, "pincode": string|null, "rto_reason": string|null, '
+                '"confidence": number}.'
+            )
+        return base
+
+    async def _try_provider(
+        self,
+        spec: _ProviderSpec,
+        user_payload: str,
+    ) -> ParsedTurn | None:
+        circ = self._circuits[spec.name]
+        if self._clock() < circ.open_until:
+            self.stats["circuit_skips"] += 1
+            self._record_error("circuit_open")
+            if not circ.warned_open:
+                logger.warning("LLM provider '%s' circuit open (%s); skipping", spec.name, circ.reason)
+                circ.warned_open = True
+            return None
+
+        system_prompt = self._build_system_prompt(include_json_schema=(spec.kind != "gemini"))
+        if spec.kind == "gemini":
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{spec.model}:generateContent"
+            headers = {"x-goog-api-key": spec.api_key, "Content-Type": "application/json"}
+            body: dict[str, Any] = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseSchema": _GEMINI_RESPONSE_SCHEMA,
+                },
+            }
+        else:
+            url = f"{spec.base_url.rstrip('/')}/chat/completions"
+            headers = {"Authorization": f"Bearer {spec.api_key}", "Content-Type": "application/json"}
+            body = {
+                "model": spec.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                "response_format": {"type": "json_object"},
+            }
+
+        client = self._get_client()
+        await self._wait_for_pacing_slot()
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                if attempt > 0:
+                    self._mark_request_sent()
+                resp = await client.post(url, headers=headers, json=body)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                code = type(exc).__name__
+                self._record_error(code)
+                if attempt < self.max_retries:
+                    delay = self._backoff_delay(attempt)
+                    self.stats["retries"] += 1
+                    logger.warning(
+                        "LLM '%s' request error (%s) on attempt %d/%d; retrying in %.2fs",
+                        spec.name,
+                        code,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                    )
+                    await self._sleeper(delay)
+                    continue
+                logger.warning("LLM '%s' failed (%s) after %d attempts", spec.name, code, self.max_retries + 1)
+                self._record_transient_failure(spec, code)
+                return None
+
+            if resp.status_code in _AUTH_OR_BILLING_STATUS_CODES:
+                self._record_error(str(resp.status_code))
+                self._open_circuit(spec, self.circuit_max_cooldown_seconds, reason=f"http_{resp.status_code}")
+                return None
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES:
+                self._record_error(str(resp.status_code))
+                raw_retry_after, is_daily_quota = _inspect_retry_error(resp)
+                if is_daily_quota:
+                    self._record_error("daily_quota_exhausted")
+                    self._open_circuit(spec, raw_retry_after or 3600.0, reason="daily_quota_exhausted")
+                    return None
+                if attempt < self.max_retries:
+                    delay = self._backoff_delay(attempt, retry_after=raw_retry_after)
+                    self.stats["retries"] += 1
+                    logger.warning(
+                        "LLM '%s' returned HTTP %s on attempt %d/%d; retrying in %.2fs",
+                        spec.name,
+                        resp.status_code,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                    )
+                    await self._sleeper(delay)
+                    continue
+                logger.warning("LLM '%s' returned HTTP %s after %d attempts", spec.name, resp.status_code, self.max_retries + 1)
+                self._record_transient_failure(spec, str(resp.status_code))
+                return None
+
+            if resp.status_code >= 400:
+                self._record_error(str(resp.status_code))
+                logger.warning("LLM '%s' returned non-retryable HTTP %s", spec.name, resp.status_code)
+                return None
+
+            try:
+                data = resp.json()
+                if spec.kind == "gemini":
+                    usage = data.get("usageMetadata", {})
+                    raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
+                    in_tokens = int(usage.get("promptTokenCount", 0))
+                    out_tokens = int(usage.get("candidatesTokenCount", 0))
+                else:
+                    usage = data.get("usage") or {}
+                    raw_json = data["choices"][0]["message"]["content"]
+                    in_tokens = int(usage.get("prompt_tokens", 0))
+                    out_tokens = int(usage.get("completion_tokens", 0))
+
+                parsed = _extract_json_object(raw_json)
+                provider_label = f"{spec.name}:{spec.model}"
+                self._reset_circuit(spec)
+                self.stats["live_calls"] += 1
+                by_p: dict[str, int] = self.stats["live_calls_by_provider"]
+                by_p[provider_label] = by_p.get(provider_label, 0) + 1
+                self.stats["input_tokens"] += in_tokens
+                self.stats["output_tokens"] += out_tokens
+                return ParsedTurn(
+                    intent=parsed.get("intent", "clarify"),
+                    day_offset=parsed.get("day_offset"),
+                    target_date=parsed.get("target_date"),
+                    slot=parsed.get("slot"),
+                    line1=parsed.get("line1"),
+                    landmark=_normalize_landmark(parsed.get("landmark")),
+                    pincode=parsed.get("pincode"),
+                    rto_reason=parsed.get("rto_reason"),
+                    confidence=float(parsed.get("confidence", 0.85)),
+                    provider=provider_label,
+                    input_tokens=in_tokens,
+                    output_tokens=out_tokens,
+                )
+            except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                code = type(exc).__name__
+                self._record_error(code)
+                logger.warning("LLM '%s' response parse error (%s)", spec.name, code)
+                return None
+
+        return None
+
     async def parse_turn(
         self,
         *,
@@ -459,7 +847,7 @@ class HybridTurnParser:
         address_draft: dict[str, Any],
         reference_date: date,
     ) -> ParsedTurn:
-        if self.provider != "gemini":
+        if self.provider == "rule":
             return self._fallback_parse(
                 masked_text=masked_text,
                 status=status,
@@ -468,9 +856,19 @@ class HybridTurnParser:
                 is_fallback=False,
             )
 
-        if not self.api_key:
+        # Hybrid fast-path: skip LLM calls for unambiguous multilingual confirm yes/no replies
+        if self.enable_confirm_fast_path and status == "awaiting_confirmation":
+            clean = (masked_text or "").strip()
+            if _CONFIRM_YES_RE.match(clean):
+                self.stats["fast_path_calls"] += 1
+                return ParsedTurn(intent="confirm_yes", confidence=0.98, provider="rule:fast_path")
+            if _CONFIRM_NO_RE.match(clean):
+                self.stats["fast_path_calls"] += 1
+                return ParsedTurn(intent="confirm_no", confidence=0.95, provider="rule:fast_path")
+
+        if not self.providers:
             if not self._warned_missing_key:
-                logger.warning("LLM_PROVIDER=gemini but GEMINI_API_KEY is empty; falling back to rule parser")
+                logger.warning("No LLM provider API keys configured for mode='%s'; falling back to rule parser", self.provider)
                 self._warned_missing_key = True
             self._record_error("missing_api_key")
             return self._fallback_parse(
@@ -482,20 +880,6 @@ class HybridTurnParser:
             )
 
         allowed_dates = [d.isoformat() for d in valid_reattempt_dates(reference_date)]
-        system_prompt = (
-            "You are a structured NLU extractor for Dellivery's COD NDR rescue agent in India. "
-            "Input text is PII-masked (tokens like <ADDR_1>, <PHONE_1>); preserve placeholder tokens verbatim in line1 if present. "
-            "Support English, Hinglish (Roman script), Hindi (Devanagari), and Tamil (Tamil script). "
-            "Never offer discounts, refunds, cashback, or free delivery. "
-            "Rules: "
-            "- If awaiting_confirmation and customer says yes/haan/sahi hai/ஆம்/சரி, intent=confirm_yes. "
-            "- For 'tomorrow'/'kal'/'कल'/'நாளை' set day_offset=1; 'day after tomorrow'/'parso'/'परसों'/'நாளை மறுநாள்' set day_offset=2; 'today'/'aaj'/'आज'/'இன்று' set day_offset=0. "
-            "- If customer names a weekday (especially Sunday) or exact date, set target_date=YYYY-MM-DD. "
-            "- Extract pincode digits verbatim even if length is not 6 (e.g. 5 digits) so backend validation can reject it. "
-            "- For landmark, return only the place name without leading 'near'/'opp'/'opposite'/'behind'/'beside' or trailing 'ke paas'/'के पास'/'அருகில்'. "
-            "- If customer refuses or says never ordered, intent=rto. "
-            "- If customer asks off-topic questions (cricket, phones, weather), intent=redirect."
-        )
         user_payload = json.dumps(
             {
                 "today_ist": reference_date.isoformat(),
@@ -514,129 +898,12 @@ class HybridTurnParser:
             ensure_ascii=False,
         )
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        body = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "responseSchema": _GEMINI_RESPONSE_SCHEMA,
-            },
-        }
-        client = self._get_client()
-        await self._wait_for_pacing_slot()
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                if attempt > 0:
-                    self._mark_request_sent()
-                resp = await client.post(
-                    url,
-                    headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
-                    json=body,
-                )
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                code = type(exc).__name__
-                self._record_error(code)
-                if attempt < self.max_retries:
-                    delay = self._backoff_delay(attempt)
-                    self.stats["retries"] += 1
-                    logger.warning(
-                        "Gemini request error (%s) on attempt %d/%d; retrying in %.2fs",
-                        code,
-                        attempt + 1,
-                        self.max_retries + 1,
-                        delay,
-                    )
-                    await self._sleeper(delay)
-                    continue
-                logger.warning(
-                    "Gemini request failed (%s) after %d attempts; falling back to rule parser",
-                    code,
-                    self.max_retries + 1,
-                )
-                return self._fallback_parse(
-                    masked_text=masked_text,
-                    status=status,
-                    address_draft=address_draft,
-                    reference_date=reference_date,
-                    is_fallback=True,
-                )
-
-            if resp.status_code in _RETRYABLE_STATUS_CODES:
-                self._record_error(str(resp.status_code))
-                if attempt < self.max_retries:
-                    retry_after = _parse_retry_after_seconds(resp, max_delay=self.max_backoff_seconds)
-                    delay = self._backoff_delay(attempt, retry_after=retry_after)
-                    self.stats["retries"] += 1
-                    logger.warning(
-                        "Gemini API returned HTTP %s on attempt %d/%d; retrying in %.2fs",
-                        resp.status_code,
-                        attempt + 1,
-                        self.max_retries + 1,
-                        delay,
-                    )
-                    await self._sleeper(delay)
-                    continue
-                logger.warning(
-                    "Gemini API returned HTTP %s after %d attempts; falling back to rule parser",
-                    resp.status_code,
-                    self.max_retries + 1,
-                )
-                return self._fallback_parse(
-                    masked_text=masked_text,
-                    status=status,
-                    address_draft=address_draft,
-                    reference_date=reference_date,
-                    is_fallback=True,
-                )
-
-            if resp.status_code >= 400:
-                self._record_error(str(resp.status_code))
-                logger.warning("Gemini API returned non-retryable HTTP %s; falling back to rule parser", resp.status_code)
-                return self._fallback_parse(
-                    masked_text=masked_text,
-                    status=status,
-                    address_draft=address_draft,
-                    reference_date=reference_date,
-                    is_fallback=True,
-                )
-
-            try:
-                data = resp.json()
-                usage = data.get("usageMetadata", {})
-                raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(raw_json)
-                in_tokens = int(usage.get("promptTokenCount", 0))
-                out_tokens = int(usage.get("candidatesTokenCount", 0))
-                self.stats["live_calls"] += 1
-                self.stats["input_tokens"] += in_tokens
-                self.stats["output_tokens"] += out_tokens
-                return ParsedTurn(
-                    intent=parsed.get("intent", "clarify"),
-                    day_offset=parsed.get("day_offset"),
-                    target_date=parsed.get("target_date"),
-                    slot=parsed.get("slot"),
-                    line1=parsed.get("line1"),
-                    landmark=_normalize_landmark(parsed.get("landmark")),
-                    pincode=parsed.get("pincode"),
-                    rto_reason=parsed.get("rto_reason"),
-                    confidence=float(parsed.get("confidence", 0.85)),
-                    provider=f"gemini:{self.model}",
-                    input_tokens=in_tokens,
-                    output_tokens=out_tokens,
-                )
-            except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                code = type(exc).__name__
-                self._record_error(code)
-                logger.warning("Gemini response parse error (%s); falling back to rule parser", code)
-                return self._fallback_parse(
-                    masked_text=masked_text,
-                    status=status,
-                    address_draft=address_draft,
-                    reference_date=reference_date,
-                    is_fallback=True,
-                )
+        for idx, spec in enumerate(self.providers):
+            result = await self._try_provider(spec, user_payload)
+            if result is not None:
+                if idx > 0:
+                    self.stats["failovers"] += 1
+                return result
 
         return self._fallback_parse(
             masked_text=masked_text,

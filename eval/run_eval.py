@@ -199,7 +199,7 @@ async def run_eval(
     os.environ["REDIS_URL"] = ""
     reload_settings()
 
-    effective_delay = (4.5 if mode == "gemini" else 0.0) if delay_seconds is None else max(0.0, delay_seconds)
+    effective_delay = (4.5 if mode != "rule" else 0.0) if delay_seconds is None else max(0.0, delay_seconds)
 
     samples, pii_tokens = load_sample_conversations(pilot_pack_dir)
     total_available = len(samples)
@@ -437,17 +437,21 @@ async def run_eval(
     print(f"Cost / Rescue    : ₹{kpis.cost_per_rescued_inr:.2f} (target: < ₹10.00)")
     print(f"Rescued Count    : {kpis.rescued_count} ({kpis.rescued_pct}%)")
     print(f"Voice Fallbacks  : {kpis.voice_fallback_count}")
-    if mode == "gemini":
+    if mode != "rule":
         print(
-            f"LLM Telemetry    : live={llm_stats['live_calls']} | fallback={llm_stats['fallback_calls']} "
-            f"| retries={llm_stats['retries']} | tokens={llm_stats['input_tokens']}/{llm_stats['output_tokens']}"
+            f"LLM Telemetry    : live={llm_stats['live_calls']} | fast_path={llm_stats['fast_path_calls']} "
+            f"| fallback={llm_stats['fallback_calls']} | failovers={llm_stats['failovers']} "
+            f"| circuit_skips={llm_stats['circuit_skips']} | retries={llm_stats['retries']} "
+            f"| tokens={llm_stats['input_tokens']}/{llm_stats['output_tokens']}"
         )
+        if llm_stats["live_calls_by_provider"]:
+            print(f"LLM Providers    : {json.dumps(llm_stats['live_calls_by_provider'])}")
         if llm_stats["errors_by_code"]:
             print(f"LLM Error Codes  : {json.dumps(llm_stats['errors_by_code'])}")
         if llm_stats["fallback_calls"] > 0:
             print(
                 f"[WARN] {llm_stats['fallback_calls']} turn(s) fell back to the rule parser — "
-                "accuracy does NOT reflect 100% live Gemini!"
+                "accuracy does NOT reflect 100% live LLM!"
             )
     print("-" * 64)
     print("By Action:")
@@ -460,15 +464,20 @@ async def run_eval(
         print("-" * 64)
         print(f"First failure ({failures[0]['conversation_id']}): {json.dumps(failures[0], ensure_ascii=False)[:400]}")
     print("=" * 64)
-    if mode == "gemini" and llm_stats["live_calls"] == 0:
-        print("[ERROR] Zero live Gemini calls succeeded — refusing to treat fallback-only run as a pass.")
+    if mode != "rule" and llm_stats["live_calls"] == 0:
+        print(f"[ERROR] Zero live LLM calls succeeded in mode={mode} — refusing to treat fallback-only run as a pass.")
         return 1
     return 0 if acc >= 95.0 and pii_leaks == 0 else 1
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run Dellivery NDR Rescue 300-conversation eval harness")
-    ap.add_argument("--mode", choices=["rule", "gemini"], default="rule", help="NLU mode")
+    ap.add_argument(
+        "--mode",
+        choices=["rule", "auto", "gemini", "groq", "openrouter"],
+        default="rule",
+        help="NLU mode (auto/gemini/groq/openrouter fail over across configured providers -> rule parser)",
+    )
     ap.add_argument("--model", type=str, default=None, help="Override LLM_MODEL (e.g. gemini-3.5-flash-lite)")
     ap.add_argument("--pilot-pack", type=Path, default=None, help="Path to extracted pilot pack directory")
     # Default reference date: Thursday 2026-12-24 IST so day_offset=1 (Fri) and day_offset=2 (Sat) are non-Sunday

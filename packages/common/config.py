@@ -56,10 +56,21 @@ class Settings(BaseModel):
     tms_poll_enabled: bool = Field(default_factory=lambda: _bool_env("TMS_POLL_ENABLED", False))
     tms_webhook_secret: str = Field(default_factory=lambda: os.getenv("TMS_WEBHOOK_SECRET", ""))
 
-    # LLM config
+    # LLM config (multi-provider free-tier failover chain -> deterministic rule parser)
     llm_provider: str = Field(default_factory=lambda: os.getenv("LLM_PROVIDER", "gemini"))
+    llm_fallback_order: list[str] = Field(
+        default_factory=lambda: _list_env("LLM_FALLBACK_ORDER", ["gemini", "groq", "openrouter"])
+    )
     llm_model: str = Field(default_factory=lambda: os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"))
     gemini_api_key: str = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
+    groq_api_key: str = Field(default_factory=lambda: os.getenv("GROQ_API_KEY", ""))
+    groq_model: str = Field(default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"))
+    groq_base_url: str = Field(default_factory=lambda: os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"))
+    openrouter_api_key: str = Field(default_factory=lambda: os.getenv("OPENROUTER_API_KEY", ""))
+    openrouter_model: str = Field(default_factory=lambda: os.getenv("OPENROUTER_MODEL", "openrouter/free"))
+    openrouter_base_url: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    )
     llm_timeout_seconds: float = Field(default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SECONDS", "15.0")))
     llm_max_retries: int = Field(default_factory=lambda: int(os.getenv("LLM_MAX_RETRIES", "3")))
     llm_min_interval_seconds: float = Field(
