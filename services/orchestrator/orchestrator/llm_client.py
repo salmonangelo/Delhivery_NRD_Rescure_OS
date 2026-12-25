@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import random
 import re
+import time
+from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 from typing import Any
 
@@ -13,6 +17,19 @@ from packages.common.config import get_settings
 from packages.common.dates import valid_reattempt_dates
 
 logger = logging.getLogger(__name__)
+
+_RETRYABLE_STATUS_CODES = {429, 500, 503, 504}
+_RETRY_DELAY_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s?\s*$", re.IGNORECASE)
+_LANDMARK_PREFIX_RE = re.compile(r"^\s*(?:near|opp\.?|opposite|behind|beside|landmark\s*[:\-]?)\s+", re.IGNORECASE)
+_LANDMARK_SUFFIX_RE = re.compile(r"\s+(?:ke\s+paas|के\s+पास|அருகில்)\s*$", re.IGNORECASE | re.UNICODE)
+
+
+def _normalize_landmark(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = _LANDMARK_PREFIX_RE.sub("", value)
+    cleaned = _LANDMARK_SUFFIX_RE.sub("", cleaned).strip(" ,।")
+    return cleaned or None
 
 
 class ParsedTurn(BaseModel):
@@ -288,8 +305,33 @@ _GEMINI_RESPONSE_SCHEMA = {
 }
 
 
+def _parse_retry_after_seconds(resp: httpx.Response, *, max_delay: float) -> float | None:
+    """Extract Retry-After header or Gemini JSON retryDelay (seconds), capped at max_delay."""
+    header = resp.headers.get("Retry-After")
+    if header:
+        try:
+            return max(0.0, min(max_delay, float(header.strip())))
+        except ValueError:
+            pass
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+    details = payload.get("error", {}).get("details", []) if isinstance(payload, dict) else []
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            raw_delay = item.get("retryDelay")
+            if isinstance(raw_delay, str):
+                m = _RETRY_DELAY_RE.match(raw_delay)
+                if m:
+                    return max(0.0, min(max_delay, float(m.group(1))))
+    return None
+
+
 class HybridTurnParser:
-    """Uses Gemini Flash structured JSON when configured & healthy; falls back cleanly to RuleBasedMultilingualParser."""
+    """Uses Gemini structured JSON when configured & healthy; falls back cleanly to RuleBasedMultilingualParser."""
 
     def __init__(
         self,
@@ -298,13 +340,110 @@ class HybridTurnParser:
         model: str | None = None,
         api_key: str | None = None,
         timeout_seconds: float | None = None,
+        max_retries: int | None = None,
+        min_interval_seconds: float | None = None,
+        max_backoff_seconds: float = 20.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleeper: Callable[[float], Awaitable[Any]] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         cfg = get_settings()
         self.provider = (provider or cfg.llm_provider or "rule").strip().lower()
-        self.model = model or cfg.llm_model or "gemini-2.5-flash"
+        self.model = model or cfg.llm_model or "gemini-3.5-flash-lite"
         self.api_key = api_key if api_key is not None else cfg.gemini_api_key
-        self.timeout_seconds = timeout_seconds or cfg.llm_timeout_seconds
+        self.timeout_seconds = timeout_seconds if timeout_seconds is not None else cfg.llm_timeout_seconds
+        self.max_retries = max(0, max_retries if max_retries is not None else cfg.llm_max_retries)
+        self.min_interval_seconds = max(
+            0.0, min_interval_seconds if min_interval_seconds is not None else cfg.llm_min_interval_seconds
+        )
+        self.max_backoff_seconds = max(0.0, max_backoff_seconds)
+        self._transport = transport
+        self._sleeper = sleeper or asyncio.sleep
+        self._clock = clock or time.monotonic
+        self._client: httpx.AsyncClient | None = None
+        self._pace_lock = asyncio.Lock()
+        self._next_allowed_at = 0.0
+        self._warned_missing_key = False
         self.fallback = RuleBasedMultilingualParser()
+        self.stats: dict[str, Any] = {
+            "live_calls": 0,
+            "rule_calls": 0,
+            "fallback_calls": 0,
+            "retries": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "errors_by_code": {},
+        }
+
+    def _record_error(self, code: str) -> None:
+        errs: dict[str, int] = self.stats["errors_by_code"]
+        errs[code] = errs.get(code, 0) + 1
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "live_calls": self.stats["live_calls"],
+            "rule_calls": self.stats["rule_calls"],
+            "fallback_calls": self.stats["fallback_calls"],
+            "retries": self.stats["retries"],
+            "input_tokens": self.stats["input_tokens"],
+            "output_tokens": self.stats["output_tokens"],
+            "errors_by_code": dict(sorted(self.stats["errors_by_code"].items())),
+        }
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                transport=self._transport,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def _wait_for_pacing_slot(self) -> None:
+        if self.min_interval_seconds <= 0.0:
+            return
+        async with self._pace_lock:
+            now = self._clock()
+            wait = self._next_allowed_at - now
+            if wait > 0.0:
+                await self._sleeper(wait)
+                now = self._clock()
+            self._next_allowed_at = now + self.min_interval_seconds
+
+    def _mark_request_sent(self) -> None:
+        if self.min_interval_seconds > 0.0:
+            self._next_allowed_at = self._clock() + self.min_interval_seconds
+
+    def _backoff_delay(self, attempt: int, retry_after: float | None = None) -> float:
+        if retry_after is not None:
+            return max(0.0, min(self.max_backoff_seconds, retry_after))
+        return min(self.max_backoff_seconds, float(2**attempt) + random.uniform(0.0, 0.5))
+
+    def _fallback_parse(
+        self,
+        *,
+        masked_text: str,
+        status: str,
+        address_draft: dict[str, Any],
+        reference_date: date,
+        is_fallback: bool,
+    ) -> ParsedTurn:
+        if is_fallback:
+            self.stats["fallback_calls"] += 1
+        else:
+            self.stats["rule_calls"] += 1
+        return self.fallback.parse(
+            masked_text=masked_text,
+            status=status,
+            address_draft=address_draft,
+            reference_date=reference_date,
+        )
 
     async def parse_turn(
         self,
@@ -320,12 +459,26 @@ class HybridTurnParser:
         address_draft: dict[str, Any],
         reference_date: date,
     ) -> ParsedTurn:
-        if self.provider != "gemini" or not self.api_key:
-            return self.fallback.parse(
+        if self.provider != "gemini":
+            return self._fallback_parse(
                 masked_text=masked_text,
                 status=status,
                 address_draft=address_draft,
                 reference_date=reference_date,
+                is_fallback=False,
+            )
+
+        if not self.api_key:
+            if not self._warned_missing_key:
+                logger.warning("LLM_PROVIDER=gemini but GEMINI_API_KEY is empty; falling back to rule parser")
+                self._warned_missing_key = True
+            self._record_error("missing_api_key")
+            return self._fallback_parse(
+                masked_text=masked_text,
+                status=status,
+                address_draft=address_draft,
+                reference_date=reference_date,
+                is_fallback=True,
             )
 
         allowed_dates = [d.isoformat() for d in valid_reattempt_dates(reference_date)]
@@ -339,6 +492,7 @@ class HybridTurnParser:
             "- For 'tomorrow'/'kal'/'कल'/'நாளை' set day_offset=1; 'day after tomorrow'/'parso'/'परसों'/'நாளை மறுநாள்' set day_offset=2; 'today'/'aaj'/'आज'/'இன்று' set day_offset=0. "
             "- If customer names a weekday (especially Sunday) or exact date, set target_date=YYYY-MM-DD. "
             "- Extract pincode digits verbatim even if length is not 6 (e.g. 5 digits) so backend validation can reject it. "
+            "- For landmark, return only the place name without leading 'near'/'opp'/'opposite'/'behind'/'beside' or trailing 'ke paas'/'के पास'/'அருகில்'. "
             "- If customer refuses or says never ordered, intent=rto. "
             "- If customer asks off-topic questions (cricket, phones, weather), intent=redirect."
         )
@@ -365,50 +519,129 @@ class HybridTurnParser:
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
             "generationConfig": {
-                "temperature": 0.1,
                 "responseMimeType": "application/json",
                 "responseSchema": _GEMINI_RESPONSE_SCHEMA,
             },
         }
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+        client = self._get_client()
+        await self._wait_for_pacing_slot()
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                if attempt > 0:
+                    self._mark_request_sent()
                 resp = await client.post(
                     url,
                     headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
                     json=body,
                 )
-            if resp.status_code >= 400:
-                logger.warning("Gemini API returned HTTP %s; falling back to rule parser", resp.status_code)
-                return self.fallback.parse(
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                code = type(exc).__name__
+                self._record_error(code)
+                if attempt < self.max_retries:
+                    delay = self._backoff_delay(attempt)
+                    self.stats["retries"] += 1
+                    logger.warning(
+                        "Gemini request error (%s) on attempt %d/%d; retrying in %.2fs",
+                        code,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                    )
+                    await self._sleeper(delay)
+                    continue
+                logger.warning(
+                    "Gemini request failed (%s) after %d attempts; falling back to rule parser",
+                    code,
+                    self.max_retries + 1,
+                )
+                return self._fallback_parse(
                     masked_text=masked_text,
                     status=status,
                     address_draft=address_draft,
                     reference_date=reference_date,
+                    is_fallback=True,
                 )
 
-            data = resp.json()
-            usage = data.get("usageMetadata", {})
-            raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(raw_json)
-            return ParsedTurn(
-                intent=parsed.get("intent", "clarify"),
-                day_offset=parsed.get("day_offset"),
-                target_date=parsed.get("target_date"),
-                slot=parsed.get("slot"),
-                line1=parsed.get("line1"),
-                landmark=parsed.get("landmark"),
-                pincode=parsed.get("pincode"),
-                rto_reason=parsed.get("rto_reason"),
-                confidence=float(parsed.get("confidence", 0.85)),
-                provider=f"gemini:{self.model}",
-                input_tokens=int(usage.get("promptTokenCount", 0)),
-                output_tokens=int(usage.get("candidatesTokenCount", 0)),
-            )
-        except Exception as exc:
-            logger.warning("Gemini parse error (%s); falling back to rule parser", type(exc).__name__)
-            return self.fallback.parse(
-                masked_text=masked_text,
-                status=status,
-                address_draft=address_draft,
-                reference_date=reference_date,
-            )
+            if resp.status_code in _RETRYABLE_STATUS_CODES:
+                self._record_error(str(resp.status_code))
+                if attempt < self.max_retries:
+                    retry_after = _parse_retry_after_seconds(resp, max_delay=self.max_backoff_seconds)
+                    delay = self._backoff_delay(attempt, retry_after=retry_after)
+                    self.stats["retries"] += 1
+                    logger.warning(
+                        "Gemini API returned HTTP %s on attempt %d/%d; retrying in %.2fs",
+                        resp.status_code,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                    )
+                    await self._sleeper(delay)
+                    continue
+                logger.warning(
+                    "Gemini API returned HTTP %s after %d attempts; falling back to rule parser",
+                    resp.status_code,
+                    self.max_retries + 1,
+                )
+                return self._fallback_parse(
+                    masked_text=masked_text,
+                    status=status,
+                    address_draft=address_draft,
+                    reference_date=reference_date,
+                    is_fallback=True,
+                )
+
+            if resp.status_code >= 400:
+                self._record_error(str(resp.status_code))
+                logger.warning("Gemini API returned non-retryable HTTP %s; falling back to rule parser", resp.status_code)
+                return self._fallback_parse(
+                    masked_text=masked_text,
+                    status=status,
+                    address_draft=address_draft,
+                    reference_date=reference_date,
+                    is_fallback=True,
+                )
+
+            try:
+                data = resp.json()
+                usage = data.get("usageMetadata", {})
+                raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = json.loads(raw_json)
+                in_tokens = int(usage.get("promptTokenCount", 0))
+                out_tokens = int(usage.get("candidatesTokenCount", 0))
+                self.stats["live_calls"] += 1
+                self.stats["input_tokens"] += in_tokens
+                self.stats["output_tokens"] += out_tokens
+                return ParsedTurn(
+                    intent=parsed.get("intent", "clarify"),
+                    day_offset=parsed.get("day_offset"),
+                    target_date=parsed.get("target_date"),
+                    slot=parsed.get("slot"),
+                    line1=parsed.get("line1"),
+                    landmark=_normalize_landmark(parsed.get("landmark")),
+                    pincode=parsed.get("pincode"),
+                    rto_reason=parsed.get("rto_reason"),
+                    confidence=float(parsed.get("confidence", 0.85)),
+                    provider=f"gemini:{self.model}",
+                    input_tokens=in_tokens,
+                    output_tokens=out_tokens,
+                )
+            except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                code = type(exc).__name__
+                self._record_error(code)
+                logger.warning("Gemini response parse error (%s); falling back to rule parser", code)
+                return self._fallback_parse(
+                    masked_text=masked_text,
+                    status=status,
+                    address_draft=address_draft,
+                    reference_date=reference_date,
+                    is_fallback=True,
+                )
+
+        return self._fallback_parse(
+            masked_text=masked_text,
+            status=status,
+            address_draft=address_draft,
+            reference_date=reference_date,
+            is_fallback=True,
+        )

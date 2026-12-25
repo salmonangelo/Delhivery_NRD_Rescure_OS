@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import date
 
 from fastapi import FastAPI, HTTPException
@@ -9,8 +10,17 @@ from orchestrator.state_machine import ConversationOrchestrator
 from packages.common.config import get_settings
 from packages.common.schemas import ProcessTurnInternalRequest, StartConversationInternalRequest
 
-app = FastAPI(title="Dellivery Orchestrator Service", version="1.0.0")
 _orch: ConversationOrchestrator | None = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    if _orch is not None:
+        await _orch.parser.aclose()
+
+
+app = FastAPI(title="Dellivery Orchestrator Service", version="1.0.0", lifespan=lifespan)
 
 
 def get_orchestrator() -> ConversationOrchestrator:

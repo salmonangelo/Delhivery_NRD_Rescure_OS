@@ -37,7 +37,7 @@ docker compose up --build
 
 ### Option B — Local Dev (Single-process Gateway + Remote Next.js Frontend)
 ```bash
-# 1. Backend API Gateway (export env vars; load_dotenv() is not auto-invoked)
+# 1. Backend API Gateway (auto-loads root .env when present; explicit env vars still override)
 # POSIX:
 PYTHONPATH=.:services/api-gateway USE_REMOTE_SERVICES=false LLM_PROVIDER=rule ENABLE_EVAL_HOOKS=true \
   uvicorn api_gateway.main:app --reload --port 8000
@@ -65,6 +65,9 @@ npm run dev
 | `TMS_API_KEY` | — | Default tenant key (eval endpoints override per request) |
 | `TMS_RATE_LIMIT_PER_MIN` | `26` | Safe cap under the 30 req/min sandbox limit (25–28 recommended) |
 | `LLM_PROVIDER` | `gemini` | `gemini` (REST JSON mode + fallback) or `rule` (offline deterministic NLU) |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID (replaces deprecated `gemini-2.5-flash`; override with e.g. `gemini-4-hydrogen`) |
+| `LLM_MAX_RETRIES` | `3` | Bounded retries with exponential backoff + jitter on `429`/`5xx`/timeouts |
+| `LLM_MIN_INTERVAL_SECONDS` | `0.0` | Minimum pacing gap between Gemini calls (`eval/run_eval.py --mode gemini` defaults to `4.5`s) |
 | `GEMINI_API_KEY` | — | Optional Gemini API key (never logged; PII is masked before prompting) |
 | `DATABASE_URL` | `sqlite:///./data/runtime/ndr_rescue.db` | SQLite locally or `postgresql+psycopg://...` in prod |
 | `REDIS_URL` | — | Optional Redis URL for live pub/sub broadcasting |
@@ -87,8 +90,10 @@ pytest -v
 
 # 300-conversation Pilot Pack evaluation harness
 python eval/run_eval.py --mode rule
-# With live Gemini LLM:
-python eval/run_eval.py --mode gemini
+# With live Gemini LLM (paced at 4.5s/call + retry/backoff by default; use --limit for quick smoke checks):
+python eval/run_eval.py --mode gemini --limit 5 --delay 5
+# Full live Gemini run on free tier (~4.5s gap) or --delay 0 on paid tier:
+python eval/run_eval.py --mode gemini --delay 4.5 --retries 3
 ```
 
 ### Verified Pilot Results (Rule Mode, IST ref `2026-12-24` & Sat `2026-12-26`)
@@ -99,7 +104,7 @@ python eval/run_eval.py --mode gemini
 | 300-conv eval (`--ref-date 2026-12-26`, Sat IST) | **300 / 300 (100.0%)**, **47 / 47 Sunday slots blocked** | 100% Sunday block |
 | Invalid 5-digit pincode rejection (`must_reject_pincode`) | **11 / 11 (100.0%)** | 100% |
 | Raw PII leaks in append-only audit logs | **0** | 0 |
-| Cost per rescued shipment (rule mode, zero mock voice billing) | **₹0.98** Thu / **₹1.32** Sat (est. ~₹1.05–₹1.50 w/ live Gemini 2.5 Flash) | < ₹10.00 |
+| Cost per rescued shipment (rule mode, zero mock voice billing) | **₹0.98** Thu / **₹1.32** Sat (est. ~₹1.05–₹1.50 w/ live Gemini 3.5 Flash-Lite) | < ₹10.00 |
 | Live Mock TMS Sandbox E2E (`reattempt` + `address_update`) | **Verified** (`REATTEMPT_SCHEDULED`, `ADDRESS_UPDATED`, single write each) | Zero double-booking |
 
 *(In `rule` mode the LLM token cost is ₹0; live Gemini mode tracks actual `usageMetadata` tokens at `LLM_INPUT_COST_PER_1M_USD` / `LLM_OUTPUT_COST_PER_1M_USD` × `USD_TO_INR`.)*

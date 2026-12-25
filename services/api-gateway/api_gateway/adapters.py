@@ -380,6 +380,8 @@ class BackendHub:
     async def close(self) -> None:
         if self._http is not None:
             await self._http.aclose()
+        if self._orch is not None:
+            await self._orch.parser.aclose()
         if self._tms is not None:
             await self._tms.close()
         if self._audit is not None:

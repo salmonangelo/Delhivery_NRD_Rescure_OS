@@ -2,7 +2,23 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from pathlib import Path
 from pydantic import BaseModel, Field
+
+
+def _load_project_dotenv() -> None:
+    """Load root .env for local dev/eval without overriding explicit host/Docker env vars."""
+    env_path = Path(__file__).resolve().parents[2] / ".env"
+    if not env_path.exists():
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(env_path, override=False)
+
+
+_load_project_dotenv()
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -42,9 +58,13 @@ class Settings(BaseModel):
 
     # LLM config
     llm_provider: str = Field(default_factory=lambda: os.getenv("LLM_PROVIDER", "gemini"))
-    llm_model: str = Field(default_factory=lambda: os.getenv("LLM_MODEL", "gemini-2.5-flash"))
+    llm_model: str = Field(default_factory=lambda: os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"))
     gemini_api_key: str = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
     llm_timeout_seconds: float = Field(default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SECONDS", "15.0")))
+    llm_max_retries: int = Field(default_factory=lambda: int(os.getenv("LLM_MAX_RETRIES", "3")))
+    llm_min_interval_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("LLM_MIN_INTERVAL_SECONDS", "0.0"))
+    )
 
     # Storage
     database_url: str = Field(default_factory=lambda: os.getenv("DATABASE_URL", "sqlite:///./data/runtime/ndr_rescue.db"))
