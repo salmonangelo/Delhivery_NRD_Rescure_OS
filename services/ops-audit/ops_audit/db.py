@@ -57,6 +57,8 @@ def create_db_session_factory(database_url: str):
     engine_kwargs: dict[str, Any] = {"connect_args": connect_args, "future": True}
     if database_url == "sqlite:///:memory:":
         engine_kwargs["poolclass"] = StaticPool
+    elif not database_url.startswith("sqlite"):
+        engine_kwargs["pool_pre_ping"] = True
 
     engine = create_engine(database_url, **engine_kwargs)
 
