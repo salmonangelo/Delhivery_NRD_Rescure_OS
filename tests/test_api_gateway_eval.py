@@ -182,3 +182,23 @@ def test_ops_strips_raw_pii_and_blocks_human_reply_on_opt_out_and_promises():
             assert r_opt_reply.status_code == 409
     finally:
         gw_main.set_hub(None)
+
+
+def test_poll_without_tms_api_key_returns_400_not_500():
+    prev = os.environ.get("TMS_API_KEY")
+    os.environ["TMS_API_KEY"] = ""
+    reload_settings()
+    hub = _build_test_hub()
+    gw_main.set_hub(hub)
+    try:
+        with TestClient(gw_main.app) as client:
+            r = client.post("/api/ops/ingest/poll", json={"max_pages": 1, "limit_start": 5})
+            assert r.status_code == 400
+            assert "TMS_API_KEY" in r.json()["detail"]
+    finally:
+        if prev is None:
+            os.environ.pop("TMS_API_KEY", None)
+        else:
+            os.environ["TMS_API_KEY"] = prev
+        reload_settings()
+        gw_main.set_hub(None)

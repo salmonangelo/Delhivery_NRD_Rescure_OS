@@ -79,10 +79,11 @@ function OpsConsoleInner() {
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const seededRef = useRef(false);
+  const autoInitRef = useRef(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), 4000);
   };
 
   const refreshListAndKpis = useCallback(async () => {
@@ -100,10 +101,41 @@ function OpsConsoleInner() {
       setKpis(kpiRes);
       setConversations(listRes.data);
       setSelectedId((cur) => cur || (listRes.data[0]?.conversation_id ?? null));
+
+      // Auto-populate when the queue is completely empty on first visit (prefer live TMS pool, fallback to demo preview)
+      const noFilters = !statusFilter && !reasonFilter && !langFilter && !brandFilter && !q;
+      if (!autoInitRef.current && noFilters && listRes.data.length === 0 && searchParams.get("seed") !== "1") {
+        autoInitRef.current = true;
+        try {
+          const polled = await api.pollTms(1, 10);
+          if (polled.started > 0) {
+            showToast(`Auto-loaded ${polled.started} open NDRs from TMS`);
+            const [nextKpi, nextList] = await Promise.all([api.getKpis(), api.listConversations()]);
+            setKpis(nextKpi);
+            setConversations(nextList.data);
+            setSelectedId((cur) => cur || (nextList.data[0]?.conversation_id ?? null));
+            return;
+          }
+        } catch {
+          // TMS_API_KEY not configured yet; fall back cleanly to demo preview rows
+        }
+        try {
+          const seeded = await api.seedDemo();
+          if (seeded.created > 0) {
+            showToast(`Loaded ${seeded.created} demo NDRs (set TMS_API_KEY for live pool)`);
+            const [nextKpi, nextList] = await Promise.all([api.getKpis(), api.listConversations()]);
+            setKpis(nextKpi);
+            setConversations(nextList.data);
+            setSelectedId((cur) => cur || (nextList.data[0]?.conversation_id ?? null));
+          }
+        } catch {
+          // leave empty cleanly if backend is unreachable
+        }
+      }
     } catch {
       // handled cleanly via WS / toast on user action
     }
-  }, [statusFilter, reasonFilter, langFilter, brandFilter, q]);
+  }, [statusFilter, reasonFilter, langFilter, brandFilter, q, searchParams]);
 
   const refreshDetail = useCallback(async (cid: string | null) => {
     if (!cid) {

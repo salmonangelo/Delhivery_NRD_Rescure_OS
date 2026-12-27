@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
@@ -44,10 +45,49 @@ def set_hub(hub: BackendHub | None) -> None:
     _hub = hub
 
 
+async def _poll_and_start_open_ndrs(max_pages: int = 1, limit_start: int = 10, api_key: str | None = None) -> tuple[int, list[dict[str, Any]]]:
+    hub = get_hub()
+    events = await hub.poll_open_ndrs(max_pages=max_pages, api_key=api_key)
+    started: list[dict[str, Any]] = []
+    existing_awbs = {c["awb"] for c in await hub.list_conversations()}
+    for ev in events:
+        if len(started) >= limit_start:
+            break
+        if ev.awb in existing_awbs:
+            continue
+        conv, _ = await hub.start_conversation(ndr_event=ev, tms_api_key=api_key)
+        started.append(_sanitize_conv_for_ops(conv))
+        existing_awbs.add(ev.awb)
+        await _broadcast_update(conv, "conversation_created")
+    return len(events), started
+
+
+async def _background_poll_loop(interval_seconds: int) -> None:
+    while True:
+        s = get_settings()
+        if s.tms_api_key:
+            try:
+                polled, started = await _poll_and_start_open_ndrs(max_pages=1, limit_start=10, api_key=s.tms_api_key)
+                if started:
+                    logger.info("Auto-polled %d open NDRs, started %d conversation(s)", polled, len(started))
+            except Exception as exc:
+                logger.warning("Background TMS poll skipped/failed: %s", exc)
+        if not s.tms_poll_enabled:
+            return
+        await asyncio.sleep(max(15, interval_seconds))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_hub()
+    s = get_settings()
+    poll_task: asyncio.Task[None] | None = None
+    if s.tms_api_key:
+        # Always run an initial poll on startup so /ops opens populated; loop only when TMS_POLL_ENABLED=true
+        poll_task = asyncio.create_task(_background_poll_loop(s.tms_poll_interval_seconds))
     yield
+    if poll_task is not None and not poll_task.done():
+        poll_task.cancel()
     if _hub is not None:
         await _hub.close()
 
@@ -288,20 +328,22 @@ class PollRequest(BaseModel):
 
 @app.post("/api/ops/ingest/poll")
 async def ops_poll_ndrs(body: PollRequest):
-    hub = get_hub()
-    api_key = body.tms_api_key or get_settings().tms_api_key or None
-    events = await hub.poll_open_ndrs(max_pages=body.max_pages, api_key=api_key)
-    started: list[dict[str, Any]] = []
-    existing_awbs = {c["awb"] for c in await hub.list_conversations()}
-    for ev in events:
-        if len(started) >= body.limit_start:
-            break
-        if ev.awb in existing_awbs:
-            continue
-        conv, _ = await hub.start_conversation(ndr_event=ev, tms_api_key=api_key)
-        started.append(conv)
-        await _broadcast_update(conv, "conversation_created")
-    return {"polled": len(events), "started": len(started), "conversations": started}
+    api_key = (body.tms_api_key or get_settings().tms_api_key or "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="TMS_API_KEY is not configured on the backend. Add it in Render Environment (or pass tms_api_key) to poll live TMS NDRs.",
+        )
+    try:
+        polled, started = await _poll_and_start_open_ndrs(
+            max_pages=body.max_pages,
+            limit_start=body.limit_start,
+            api_key=api_key,
+        )
+    except Exception as exc:
+        logger.warning("TMS poll failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"TMS poll failed: {exc}") from exc
+    return {"polled": polled, "started": len(started), "conversations": started}
 
 
 @app.post("/api/ops/sandbox/demo-ndr")
