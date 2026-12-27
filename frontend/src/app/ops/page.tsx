@@ -220,7 +220,7 @@ function OpsConsoleInner() {
     if (!selectedConv) return;
     const nextEnabled = !selectedConv.human_takeover;
     try {
-      await api.setTakeover(selectedConv.conversation_id, nextEnabled, "Fatima (Ops Lead)", "Manual desk action");
+      await api.setTakeover(selectedConv.conversation_id, nextEnabled, "Ops Lead", "Manual desk action");
       showToast(nextEnabled ? "Human Takeover enabled — AI paused" : "Returned conversation to AI agent");
       await Promise.all([refreshDetail(selectedConv.conversation_id), refreshListAndKpis()]);
     } catch (e) {
@@ -234,7 +234,7 @@ function OpsConsoleInner() {
     const text = humanReply.trim();
     setHumanReply("");
     try {
-      await api.sendHumanReply(selectedConv.conversation_id, text, "Fatima (Ops Lead)");
+      await api.sendHumanReply(selectedConv.conversation_id, text, "Ops Lead");
       showToast("Reply sent from Ops desk");
       await Promise.all([refreshDetail(selectedConv.conversation_id), refreshListAndKpis()]);
     } catch (err) {

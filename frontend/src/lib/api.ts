@@ -54,7 +54,7 @@ export const api = {
     apiFetch<{ conversation: Conversation; timeline: AuditEvent[] }>(
       `/api/ops/conversations/${encodeURIComponent(conversationId)}`
     ),
-  setTakeover: (conversationId: string, enabled: boolean, agentName = "Fatima (Ops Lead)", reason = "") =>
+  setTakeover: (conversationId: string, enabled: boolean, agentName = "Ops Lead", reason = "") =>
     apiFetch<{ conversation: Conversation }>(
       `/api/ops/conversations/${encodeURIComponent(conversationId)}/takeover`,
       {
@@ -62,7 +62,7 @@ export const api = {
         body: JSON.stringify({ enabled, agent_name: agentName, reason }),
       }
     ),
-  sendHumanReply: (conversationId: string, text: string, agentName = "Fatima (Ops Lead)") =>
+  sendHumanReply: (conversationId: string, text: string, agentName = "Ops Lead") =>
     apiFetch<{ conversation: Conversation }>(
       `/api/ops/conversations/${encodeURIComponent(conversationId)}/reply`,
       {
