@@ -4,6 +4,14 @@ Production-grade, microservice-based AI rescue agent for failed Cash-on-Delivery
 
 It contacts NDR customers in **English, Hinglish (Roman), Hindi (Devanagari), and Tamil (Tamil script)**, enforces zero-LLM legal/brand safety guardrails, validates IST delivery windows (no Sundays) and live pincode serviceability, commits **idempotent** TMS write-backs, and gives the NDR desk a live Ops Console with one-click Human Takeover and real-time **₹ cost per rescued shipment**.
 
+## Live Deployment
+- **Ops Console (Vercel, no login required):** https://delhivery-nrd-rescure-os.vercel.app/ops
+- **Landing Page:** https://delhivery-nrd-rescure-os.vercel.app
+- **API Gateway Base URL (Render):** https://dellivery-ndr-rescue-api-w6ih.onrender.com
+- **Health / Swagger Docs:** https://dellivery-ndr-rescue-api-w6ih.onrender.com/health · https://dellivery-ndr-rescue-api-w6ih.onrender.com/docs
+
+*(Free-tier Render instances sleep after ~15 minutes idle; allow ~30–50s for the first cold-start request.)*
+
 ## Documentation
 - [docs/discovery.md](docs/discovery.md) — Stakeholder brief, Pilot Pack v1.1 baseline metrics, targets, scope, and risks.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Microservice topology diagram, idempotency design, API reference, and real-carrier TMS swap guide.
@@ -115,8 +123,8 @@ python eval/run_eval.py --mode gemini --delay 4.5 --retries 3
 
 ## Test Logins
 No login or session cookie is required for this pilot demo:
-- **Ops Console:** `<FRONTEND_URL>/ops` (click **Seed 5 Demos** or **Poll TMS (50/pg)** to populate).
-- **Customer Chat Simulator:** `<FRONTEND_URL>/chat/<conversation_id>` (linked directly from each row in `/ops`).
+- **Ops Console:** https://delhivery-nrd-rescure-os.vercel.app/ops (click **Seed 5 Demos** or **Poll TMS (50/pg)** to populate).
+- **Customer Chat Simulator:** `https://delhivery-nrd-rescure-os.vercel.app/chat/<conversation_id>` (linked directly from each row in `/ops`).
 - **Eval Hooks:** Protected only by the server-side `ENABLE_EVAL_HOOKS=true` flag; callers pass `tms_api_key` in `POST /api/eval/conversations`.
 
 *(Note: Production deployments should put `/ops` behind SSO/RBAC before exposing real customer shipments.)*
