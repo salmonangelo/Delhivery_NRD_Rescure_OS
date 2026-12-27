@@ -21,8 +21,11 @@ from packages.common.schemas import (
 
 
 def _ensure_monorepo_service_paths() -> None:
-    # Only used when USE_REMOTE_SERVICES=false (single-container local/free-tier mode)
-    root = Path(__file__).resolve().parents[3]
+    # Works both in Docker (/app/api_gateway/adapters.py) and local monorepo (services/api-gateway/api_gateway/adapters.py)
+    here = Path(__file__).resolve()
+    root = next((p for p in here.parents[1:] if (p / "services").is_dir()), None)
+    if root is None:
+        return
     for sub in ("tms-adapter", "safety-guard", "ops-audit", "orchestrator"):
         p = str(root / "services" / sub)
         if Path(p).exists() and p not in sys.path:

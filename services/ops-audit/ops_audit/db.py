@@ -43,6 +43,12 @@ class RedisBroadcaster:
 
 
 def create_db_session_factory(database_url: str):
+    # Normalize Supabase/Render postgres:// or postgresql:// URLs to psycopg v3 driver
+    if database_url.startswith("postgres://"):
+        database_url = "postgresql+psycopg://" + database_url[len("postgres://") :]
+    elif database_url.startswith("postgresql://"):
+        database_url = "postgresql+psycopg://" + database_url[len("postgresql://") :]
+
     connect_args: dict[str, Any] = {}
     if database_url.startswith("sqlite:///"):
         raw_path = database_url[len("sqlite:///") :]
