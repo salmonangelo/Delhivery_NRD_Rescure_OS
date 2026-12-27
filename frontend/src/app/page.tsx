@@ -7,8 +7,8 @@ import {
   ChatTeardropText,
   CheckCircle,
   ShieldCheck,
-  Stack,
 } from "@phosphor-icons/react";
+import { BrandMark } from "@/components/BrandMark";
 import { api, API_BASE_URL } from "@/lib/api";
 
 export default function HomePage() {
@@ -30,9 +30,7 @@ export default function HomePage() {
       <div className="max-w-5xl w-full mx-auto">
         <header className="flex items-center justify-between pb-10 border-b border-[#E3E7E5]">
           <div className="flex items-center gap-2.5">
-            <div className="h-9 w-9 rounded-lg bg-[#0F766E] text-white flex items-center justify-center">
-              <Stack size={20} weight="bold" />
-            </div>
+            <BrandMark size={38} className="shrink-0 shadow-sm" />
             <div>
               <p className="text-sm font-semibold tracking-tight text-[#11181C]">Dellivery NDR Rescue</p>
               <p className="text-xs text-[#5B6864] font-mono">COD Recovery Platform · v1.0</p>

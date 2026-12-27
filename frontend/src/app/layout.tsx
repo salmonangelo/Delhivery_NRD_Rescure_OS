@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
@@ -12,9 +12,24 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+export const viewport: Viewport = {
+  themeColor: "#0F766E",
+};
+
 export const metadata: Metadata = {
-  title: "Dellivery NDR Rescue — Ops Console & Chat Simulator",
-  description: "Multilingual AI rescue platform for failed COD shipments with deterministic safety guards and idempotent TMS write-backs.",
+  title: {
+    default: "Dellivery NDR Rescue — Ops Console & Chat Simulator",
+    template: "%s · Dellivery NDR Rescue",
+  },
+  description:
+    "Multilingual AI rescue platform for failed COD shipments with deterministic safety guards and idempotent TMS write-backs.",
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/icon.svg", type: "image/svg+xml" },
+    ],
+    apple: [{ url: "/apple-icon.png", sizes: "180x180", type: "image/png" }],
+  },
 };
 
 export default function RootLayout({

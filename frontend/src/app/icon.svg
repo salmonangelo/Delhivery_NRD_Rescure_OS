@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="dnr-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#075E54"/>
+    </linearGradient>
+  </defs>
+  <!-- Squircle Tile -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#dnr-bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#5EEAD4" stroke-opacity="0.22" stroke-width="1.5"/>
+
+  <!-- Isometric Delivery Parcel -->
+  <path
+    d="M32 13L50 22.8V41.2L32 51L14 41.2V22.8L32 13Z"
+    fill="#FFFFFF"
+    fill-opacity="0.12"
+    stroke="#FFFFFF"
+    stroke-width="3.2"
+    stroke-linejoin="round"
+  />
+  <path d="M32 13L50 22.8L32 32.6L14 22.8L32 13Z" fill="#FFFFFF" fill-opacity="0.09"/>
+  <path
+    d="M14 22.8L32 32.6L50 22.8M32 32.6V51"
+    stroke="#FFFFFF"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Center Shipping Tape Accent -->
+  <path
+    d="M23 17.9L41 27.7"
+    stroke="#99F6E4"
+    stroke-width="2.6"
+    stroke-linecap="round"
+  />
+
+  <!-- Rescue Checkmark Badge -->
+  <circle cx="46.5" cy="46.5" r="11" fill="#075E54"/>
+  <circle cx="46.5" cy="46.5" r="9" fill="#34D399"/>
+  <path
+    d="M42.3 46.6L45.2 49.5L50.8 43.7"
+    stroke="#064E3B"
+    stroke-width="3"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

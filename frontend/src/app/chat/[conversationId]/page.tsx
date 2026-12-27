@@ -7,9 +7,9 @@ import {
   ArrowLeft,
   Checks,
   PaperPlaneTilt,
-  Package,
   ShieldCheck,
 } from "@phosphor-icons/react";
+import { BrandMark } from "@/components/BrandMark";
 import { api } from "@/lib/api";
 import type { Conversation } from "@/lib/types";
 
@@ -77,9 +77,7 @@ export default function ChatSimulatorPage() {
           <Link href="/ops" className="p-1.5 -ml-1.5 rounded-full hover:bg-white/10" aria-label="Back to Ops">
             <ArrowLeft size={20} weight="bold" />
           </Link>
-          <div className="h-9 w-9 rounded-full bg-[#128C7E] flex items-center justify-center shrink-0">
-            <Package size={18} weight="fill" />
-          </div>
+          <BrandMark size={36} variant="circle" className="shrink-0" />
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold truncate">
               {conv ? `${conv.brand} · Dellivery` : "Dellivery Delivery Support"}

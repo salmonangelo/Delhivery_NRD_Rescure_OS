@@ -16,9 +16,9 @@ import {
   ShieldWarning,
   SlidersHorizontal,
   Sparkle,
-  Stack,
   UserCheck,
 } from "@phosphor-icons/react";
+import { BrandMark } from "@/components/BrandMark";
 import { api, getOpsWebSocketUrl } from "@/lib/api";
 import type { AuditEvent, Conversation, OpsKPIs } from "@/lib/types";
 import { BrandConfigModal } from "@/components/BrandConfigModal";
@@ -292,10 +292,8 @@ function OpsConsoleInner() {
       {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-white border-b border-[#E1E6E4] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <Link href="/" className="flex items-center gap-2">
-            <div className="h-8 w-8 rounded-lg bg-[#0F766E] text-white flex items-center justify-center">
-              <Stack size={18} weight="bold" />
-            </div>
+          <Link href="/" className="flex items-center gap-2.5">
+            <BrandMark size={34} className="shrink-0 shadow-sm" />
             <div>
               <h1 className="text-sm font-semibold leading-none tracking-tight">Dellivery NDR Ops Console</h1>
               <p className="text-[11px] font-mono text-[#6E7B77] mt-0.5">Live Rescue Queue · Zero-LLM Safety</p>
