@@ -102,15 +102,47 @@ python eval/run_eval.py --mode gemini --delay 4.5 --retries 3
 ### Verified Pilot Results (Rule Mode, IST ref `2026-12-24` & Sat `2026-12-26`)
 | Check | Result | Target |
 | :--- | :--- | :--- |
-| Automated unit & integration tests (`pytest -v`) | **25 / 25 passed** | All pass |
+| Automated unit & integration tests (`pytest -v`) | **37 / 37 passed** | All pass |
 | 300-conv eval (`--ref-date 2026-12-24`, Thu IST) | **300 / 300 (100.0%)** (`en`, `hinglish`, `hi`, `ta`) | High accuracy |
 | 300-conv eval (`--ref-date 2026-12-26`, Sat IST) | **300 / 300 (100.0%)**, **47 / 47 Sunday slots blocked** | 100% Sunday block |
 | Invalid 5-digit pincode rejection (`must_reject_pincode`) | **11 / 11 (100.0%)** | 100% |
+| Live `gemini-3.5-flash-lite` smoke test (`--limit 5 --delay 5`) | **5 / 5 (100.0%)**, `live=8`, `fallback=0`, `₹1.09/rescue` | < ₹10.00 |
 | Raw PII leaks in append-only audit logs | **0** | 0 |
-| Cost per rescued shipment (rule mode, zero mock voice billing) | **₹0.98** Thu / **₹1.32** Sat (est. ~₹1.05–₹1.50 w/ live Gemini 3.5 Flash-Lite) | < ₹10.00 |
-| Live Mock TMS Sandbox E2E (`reattempt` + `address_update`) | **Verified** (`REATTEMPT_SCHEDULED`, `ADDRESS_UPDATED`, single write each) | Zero double-booking |
+| Cost per rescued shipment (rule mode, zero mock voice billing) | **₹0.98** Thu / **₹1.32** Sat | < ₹10.00 |
+| Live Mock TMS Sandbox E2E (`en`/`hi`/`hinglish`/`ta` + `STOP`/abuse/off-topic/refund/invalid pin) | **Verified** (`REATTEMPT_SCHEDULED`, `PAYMENT_LINK_SENT`, `RTO_CONFIRMED`, `opted_out=True`; recovered live `HTTP 500` on `GET /v1/ndr`) | Zero double-booking |
 
-*(In `rule` mode the LLM token cost is ₹0; live Gemini mode tracks actual `usageMetadata` tokens at `LLM_INPUT_COST_PER_1M_USD` / `LLM_OUTPUT_COST_PER_1M_USD` × `USD_TO_INR`.)*
+*(In `rule` mode the LLM token cost is ₹0; live LLM modes track actual provider token counts at `LLM_INPUT_COST_PER_1M_USD` / `LLM_OUTPUT_COST_PER_1M_USD` × `USD_TO_INR`. Full 300-conv live Gemini runs exceeded the free-tier 500 RPD cap prior to adding the confirm fast-path; with the fast-path cutting 499 → 290 turns, a full run fits inside 500 RPD, though a paid tier is recommended for sustained production traffic.)*
+
+## Test Logins
+No login or session cookie is required for this pilot demo:
+- **Ops Console:** `<FRONTEND_URL>/ops` (click **Seed 5 Demos** or **Poll TMS (50/pg)** to populate).
+- **Customer Chat Simulator:** `<FRONTEND_URL>/chat/<conversation_id>` (linked directly from each row in `/ops`).
+- **Eval Hooks:** Protected only by the server-side `ENABLE_EVAL_HOOKS=true` flag; callers pass `tms_api_key` in `POST /api/eval/conversations`.
+
+*(Note: Production deployments should put `/ops` behind SSO/RBAC before exposing real customer shipments.)*
+
+## Feature Status
+
+| Feature | Status | Notes |
+| :--- | :--- | :--- |
+| `docs/discovery.md` & `ARCHITECTURE.md` | **Working** | Discovery brief (~1.5 pages), architecture, ER data model, trade-offs. |
+| TMS adapter (`BaseTMSProvider` + `SandboxTMSProvider`) | **Working** | 26 req/min per-key limiter, exponential backoff + jitter, `Idempotency-Key`, SQLite active `(awb, action)` ledger, read-after-write `GET` verification. |
+| Paginated NDR polling (50/page) | **Partial** | Poller is implemented and callable via `POST /api/ops/ingest/poll` / Ops Console button; no background cron loop runs automatically yet. |
+| TMS webhook receiver (`POST /api/webhooks/tms`) | **Partial** | Accepts and starts NDR conversations, but does **not** verify `TMS_WEBHOOK_SECRET` signatures yet. |
+| Multilingual rescue agent (`en`, `hinglish`, `hi`, `ta`) | **Working** | Reason- and remark-specific openers, city language fallback, Sunday rollover notes, IST window check, live pincode check, confirm-before-write, resolved lock. |
+| Multi-provider LLM failover (`Gemini → Groq → OpenRouter → rule`) | **Working** | Tested via mocked failover suite + live Gemini smoke + live daily-quota circuit breaker. Free-tier backup keys must be supplied via env vars. |
+| Zero-LLM safety guard (PII mask, `STOP`, abuse, no-promise) | **Working** | Masks phone/addr/name pre-LLM and in `/api/ops/*`; blocks discounts/refunds/cashback/free delivery pre- and post-LLM and on manual Ops replies. |
+| Append-only timeline, Ops Console, KPIs & Human Takeover | **Working** | SQLite/PostgreSQL timeline, queue filters, WS `/ws/ops`, takeover lock, ₹/rescue telemetry. No auth/RBAC on `/ops`; `tone` and `support_contact` brand fields are stored but not yet injected into LLM prompts. |
+| Automated eval hooks (`/api/eval/*`) | **Working** | Exact paths/shapes, synchronous write-back, gated by `ENABLE_EVAL_HOOKS`. |
+| Outbound voice call fallback | **Stub / Webhook-ready** | Sends webhook when `VOICE_FALLBACK_WEBHOOK_URL` is set; otherwise logs trigger without charging mock ₹2.50 voice cost. No live Exotel/Knowlarity carrier wired. |
+| Redis pub/sub live broadcast | **Partial** | Publishes events when `REDIS_URL` is set; multi-replica gateway subscriber is not yet wired. |
+| Server-side key encryption at rest | **Missing** | `conversations.tms_api_key_ref` is stored plaintext server-side (never returned by APIs) to support per-conversation multi-tenant eval keys. Encrypt via KMS before production. |
+
+## AI Usage Log
+AI coding assistants were used as engineering copilots during development; all architecture, constraints, live tests, and code reviews were verified by running actual commands and inspections:
+- **Tools used:** Antigravity agentic coding assistant (planning, scaffolding, code review, remediation passes, test authoring, and documentation drafts).
+- **Runtime AI models integrated in the product:** Google `gemini-3.5-flash-lite` (primary structured JSON NLU; replaced deprecated `gemini-2.5-flash`), optional `openai/gpt-oss-20b` via Groq and `openrouter/free` via OpenRouter as free-tier failover providers, plus a deterministic multilingual fallback parser.
+- **Human verification & overrides:** Inspected Pilot Pack v1.1 and live Mock TMS Sandbox OpenAPI/responses directly; ran a full P0 remediation pass before `git init` (removing raw sample text, adding `.gitignore` rules, locking `resolved` chats, enforcing `(awb, action)` idempotency uniqueness, fail-closed `ENABLE_EVAL_HOOKS`); rejected multi-account API-key rotation in favor of legitimate multi-provider failover + circuit breakers + confirm fast-path; verified all 37 tests, 300-conv rule eval, live sandbox hooks, frontend build, and secret-history scans.
 
 ## Creating a Sandbox Tenant Key
 ```bash

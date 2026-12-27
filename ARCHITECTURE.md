@@ -57,9 +57,11 @@ Deterministic, **zero-LLM** compliance gate executed **before and after** every 
 
 ### `services/orchestrator` (Internal port 8004)
 - **Tailored Openers (`orchestrator/openers.py`)**: Reason-code and `courier_remark`-specific openers across English, Hinglish (Roman), Hindi (Devanagari), and Tamil (Tamil script), with city-based language fallback when `preferred_language` is `null` (Tamil for Chennai/Coimbatore, bilingual EN+Hinglish for Delhi/Jaipur/Lucknow/Patna/Mumbai, English for Bengaluru/Hyderabad/Pune) and Friday/Saturday Sunday-rollover notes.
-- **Hybrid Structured-JSON NLU (`orchestrator/llm_client.py`)**:
-  - Calls Gemini REST API (`x-goog-api-key` header, `responseMimeType: "application/json"`, `responseSchema`, temperature `0.1`) with masked text only and tracks real `promptTokenCount` / `candidatesTokenCount`.
-  - Gracefully falls back to a deterministic multilingual extractor when `LLM_PROVIDER=rule` or if Gemini errors/times out.
+- **Hybrid Structured-JSON NLU & Multi-Provider Failover (`orchestrator/llm_client.py`)**:
+  - **Confirm fast-path:** Unambiguous English/Hinglish/Hindi/Tamil yes/no replies when `status == "awaiting_confirmation"` bypass the LLM (`provider="rule:fast_path"`), cutting **41.9%** of turns on the pilot pack (499 → 290 LLM calls).
+  - **Failover chain:** `Gemini` (`gemini-3.5-flash-lite`, `x-goog-api-key`, `responseMimeType: "application/json"`, `responseSchema`, deprecated `temperature` omitted) → optional `Groq` (`openai/gpt-oss-20b`, OpenAI-compatible JSON mode) → optional `OpenRouter` (`openrouter/free`, OpenAI-compatible JSON mode) → deterministic `RuleBasedMultilingualParser`.
+  - **Resilience:** Pooled `httpx.AsyncClient`, optional async pacing (`LLM_MIN_INTERVAL_SECONDS`), bounded retries with exponential backoff + jitter (honoring `Retry-After` and Gemini `retryDelay`), fenced-JSON stripping, and **per-provider circuit breakers** (daily `PerDay` `429` quota or `401`/`402`/`403` fail over immediately with zero wasted retries; 3 consecutive transient failures open that provider's circuit for 60s before a half-open probe).
+  - Only PII-masked text leaves `safety-guard` regardless of which provider responds; tracks per-provider live calls, failovers, retries, circuit skips, and token counts.
 - **State Machine (`orchestrator/state_machine.py`)**:
   - States: `open` → `collecting_details` / `collecting_address` → `awaiting_confirmation` → `resolved` (locked against follow-up writes; `STOP` still honored) | `opted_out` | `closed_politely` | `escalated_ops`.
   - **IST Date Guard**: Allows only `today` through `today + 3 days` (IST); strictly blocks **Sundays** and proposes valid alternatives.
@@ -89,7 +91,86 @@ Standalone App Router application deployable directly to Vercel. Communicates ex
 - `/chat/[conversationId]` — WhatsApp-style customer chat simulator (language/status strip, quick-reply test chips, read ticks, delivery metadata).
 - `/ops` — Live Ops Console with KPI strip (including **₹ cost/rescue** vs ₹10 ceiling), filters, conversation queue, live thread with redacted PII markers, append-only shipment timeline, one-click **Human Takeover** toggle + agent reply box, reminder/voice-fallback trigger, and per-brand config panel.
 
-## 3. Swapping in a Real Carrier TMS
+## 3. Data Model
+
+Operational state is stored via SQLAlchemy 2.0 (`services/ops-audit/ops_audit/models.py`, SQLite locally or PostgreSQL in production), while `services/tms-adapter` maintains a separate durable SQLite write-idempotency ledger (`services/tms-adapter/tms_adapter/idempotency.py`).
+
+```mermaid
+erDiagram
+    conversations ||--o{ audit_events : "logs"
+    brand_configs ||--o{ conversations : "configures"
+    conversations ||--o{ write_attempts : "awb (logical)"
+
+    conversations {
+        string conversation_id PK
+        string awb
+        string ndr_id
+        string brand
+        string reason_code
+        int attempt_no
+        string language
+        float cod_amount
+        string status
+        string outcome_action
+        bool opted_out
+        bool human_takeover
+        bool tms_write_verified
+        string tms_idempotency_key
+        float cost_inr
+        string created_at
+        string resolved_at
+    }
+    audit_events {
+        int id PK
+        string awb
+        string conversation_id
+        string event_type
+        text payload_json
+        string created_at
+    }
+    brand_configs {
+        string brand PK
+        string tone
+        text allowed_actions_json
+        text languages_json
+        string support_contact
+        bool voice_fallback_enabled
+        string updated_at
+    }
+    write_attempts {
+        string idempotency_key PK
+        string awb
+        string ndr_id
+        string action
+        text payload_json
+        string status
+        int attempt_count
+        string payment_link
+        text last_error
+        string updated_at
+    }
+```
+
+| Table | Store | Key Constraints & Privacy Notes |
+| :--- | :--- | :--- |
+| `conversations` | `ops-audit` DB | PK `conversation_id`; indexed on `awb`, `ndr_id`, `brand`, `reason_code`, `language`, `status`, `outcome_action`, `created_at`. Holds `pii_vault_json` and `tms_api_key_ref` strictly server-side (raw message text and vault/key fields are stripped from `/api/ops/*` and `/ws/ops`). |
+| `audit_events` | `ops-audit` DB | Append-only (`id` auto-increment PK); indexed on `awb`, `conversation_id`, `event_type`, `created_at`. Stores masked previews and structured metadata only (0 PII leaks verified on 300-conv eval). |
+| `brand_configs` | `ops-audit` DB | PK `brand`; pre-seeded for all 10 pilot brands. `allowed_actions`, `languages`, and `voice_fallback_enabled` are enforced at runtime; `tone` and `support_contact` are stored for future prompt/template customization. |
+| `write_attempts` | `tms-adapter` SQLite (WAL) | PK `idempotency_key` (SHA-256 prefix of `awb:ndr_id:action:canonical_payload`); **partial unique index** `UNIQUE(awb, action) WHERE status IN ('pending', 'verified')` prevents conflicting or duplicate active writes even when `ndr_id` is empty. |
+
+## 4. Key Design Trade-offs
+
+| Decision | Chosen Approach | Alternative | Why Chosen & Accepted Trade-off |
+| :--- | :--- | :--- | :--- |
+| **Deployment shape** | Modular microservices + `USE_REMOTE_SERVICES=false` in-process mode | Pure monolith or mandatory Kubernetes | Real service boundaries for Docker Compose/prod while keeping single-container free-tier hosting (Render/Railway) simple and fast. Trade-off: in-process mode shares one process failure domain. |
+| **Ingestion** | Paginated polling (`50/page`) + webhook endpoint | Webhooks only | Kick-off/sandbox note dropped webhooks; polling catches missed NDRs safely under 26 req/min. Trade-off: background cron scheduler isn't wired yet (manual trigger via `/api/ops/ingest/poll`). |
+| **Idempotency & storage** | Local SQLite WAL ledger + read-after-write `GET` | Trusting TMS header alone / Postgres advisory locks | Protects against lost responses and duplicate writes with different keys; zero external dependency for `tms-adapter`. Trade-off: multi-replica `tms-adapter` deployments should migrate `write_attempts` to Postgres. |
+| **Compliance guardrails** | Deterministic regex pre- and post-LLM (`safety-guard`) | LLM-as-a-judge moderation | Zero latency, zero cost, guaranteed deterministic enforcement of `STOP`, PII masking, and no-promise rules. Trade-off: novel phrasing can occasionally miss a regex and relies on both prompt rules + regex. |
+| **LLM resilience** | Confirm fast-path + multi-provider free failover (`Gemini → Groq → OpenRouter → rule`) + circuit breakers | Single paid vendor | Survives free-tier daily caps, `401`/`402`/`403`, and `503` blips without crashing live jury demos, while keeping cost ~₹1/rescue. Trade-off: subtle phrasing extraction accuracy is slightly lower when degraded to the rule parser; prod should enable Tier 1 billing. |
+| **Eval hook execution** | Synchronous pipeline inside `POST /api/eval/conversations/{id}/messages` | Async queue + polling | Matches the exact automated eval contract (writes finish before HTTP `200`). Trade-off: holds HTTP connection open during TMS retry/backoff on transient `5xx`. |
+| **Ops auth & webhook security** | No login on `/ops` (demo requirement); `ENABLE_EVAL_HOOKS` defaults `false` | Full OAuth/JWT + HMAC enforcement | Lets reviewers open the live link directly without login cookies. Trade-off: production rollout must add SSO/RBAC on `/ops`, verify `TMS_WEBHOOK_SECRET`, and encrypt `tms_api_key_ref` at rest. |
+
+## 5. Swapping in a Real Carrier TMS
 
 Zero changes are needed in `safety-guard`, `orchestrator`, `ops-audit`, `api-gateway`, or `frontend`:
 
