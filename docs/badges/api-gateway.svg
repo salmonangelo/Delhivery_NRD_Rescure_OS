@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="22" role="img" aria-label="API Gateway: Render">
+  <rect width="88" height="22" rx="3" fill="#1F2937"/>
+  <rect x="88" width="56" height="22" rx="3" fill="#075E54"/>
+  <rect x="88" width="4" height="22" fill="#075E54"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5">
+    <text x="44" y="14.5">API Gateway</text>
+    <text x="116" y="14.5" font-weight="600">Render</text>
+  </g>
+</svg>

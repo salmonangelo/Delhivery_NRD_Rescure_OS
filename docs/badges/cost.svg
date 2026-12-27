@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="184" height="22" role="img" aria-label="Cost / Rescue: INR 0.98 - 1.32">
+  <rect width="92" height="22" rx="3" fill="#1F2937"/>
+  <rect x="92" width="92" height="22" rx="3" fill="#0F766E"/>
+  <rect x="92" width="4" height="22" fill="#0F766E"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5">
+    <text x="46" y="14.5">Cost / Rescue</text>
+    <text x="138" y="14.5" font-weight="600">&#8377;0.98&#8211;&#8377;1.32</text>
+  </g>
+</svg>

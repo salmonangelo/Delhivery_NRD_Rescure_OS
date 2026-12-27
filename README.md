@@ -6,11 +6,11 @@
 
 **Multilingual, compliance-hardened AI rescue agent for failed Cash-on-Delivery (COD) shipments — built to plug directly into a real carrier TMS.**
 
-[![Live Ops Console](https://img.shields.io/badge/Live_Ops_Console-Vercel-0F766E?style=flat-square)](https://delhivery-nrd-rescure-os.vercel.app/ops)
-[![API Gateway](https://img.shields.io/badge/API_Gateway-Render-075E54?style=flat-square)](https://dellivery-ndr-rescue-api-w6ih.onrender.com/docs)
-[![Tests](https://img.shields.io/badge/Tests-38%2F38_passing-10B981?style=flat-square)](#verification--eval-results)
-[![Eval](https://img.shields.io/badge/Pilot_Eval-300%2F300_(100%25)-10B981?style=flat-square)](#verification--eval-results)
-[![Cost](https://img.shields.io/badge/Cost_%2F_Rescue-%E2%82%B90.98%E2%80%93%E2%82%B91.32-0F766E?style=flat-square)](#verification--eval-results)
+[![Live Ops Console](docs/badges/live-ops.svg)](https://delhivery-nrd-rescure-os.vercel.app/ops)
+[![API Gateway](docs/badges/api-gateway.svg)](https://dellivery-ndr-rescue-api-w6ih.onrender.com/docs)
+[![Tests](docs/badges/tests.svg)](#verification--eval-results)
+[![Eval](docs/badges/eval.svg)](#verification--eval-results)
+[![Cost](docs/badges/cost.svg)](#verification--eval-results)
 
 [**Open Live Ops Console →**](https://delhivery-nrd-rescure-os.vercel.app/ops) · [**Landing Page**](https://delhivery-nrd-rescure-os.vercel.app) · [**API Docs (Swagger)**](https://dellivery-ndr-rescue-api-w6ih.onrender.com/docs) · [**Discovery Brief**](docs/discovery.md) · [**Architecture**](ARCHITECTURE.md)
 

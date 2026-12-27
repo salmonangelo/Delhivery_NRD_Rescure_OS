@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="174" height="22" role="img" aria-label="Pilot Eval: 300/300 (100%)">
+  <rect width="68" height="22" rx="3" fill="#1F2937"/>
+  <rect x="68" width="106" height="22" rx="3" fill="#059669"/>
+  <rect x="68" width="4" height="22" fill="#059669"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5">
+    <text x="34" y="14.5">Pilot Eval</text>
+    <text x="121" y="14.5" font-weight="600">300/300 (100%)</text>
+  </g>
+</svg>

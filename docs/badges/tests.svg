@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="146" height="22" role="img" aria-label="Tests: 38/38 passing">
+  <rect width="48" height="22" rx="3" fill="#1F2937"/>
+  <rect x="48" width="98" height="22" rx="3" fill="#059669"/>
+  <rect x="48" width="4" height="22" fill="#059669"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5">
+    <text x="24" y="14.5">Tests</text>
+    <text x="97" y="14.5" font-weight="600">38/38 passing</text>
+  </g>
+</svg>

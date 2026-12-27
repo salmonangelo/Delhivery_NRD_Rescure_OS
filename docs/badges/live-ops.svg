@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="22" role="img" aria-label="Live Ops Console: Vercel">
+  <rect width="108" height="22" rx="3" fill="#1F2937"/>
+  <rect x="108" width="52" height="22" rx="3" fill="#0F766E"/>
+  <rect x="108" width="4" height="22" fill="#0F766E"/>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5">
+    <text x="54" y="14.5">Live Ops Console</text>
+    <text x="134" y="14.5" font-weight="600">Vercel</text>
+  </g>
+</svg>
